@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#e9f1fb" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#07111e" media="(prefers-color-scheme: dark)" />
+<meta name="color-scheme" content="light dark" />
+<meta name="description" content="天气战士 · 老实看天气。当前天气、逐小时预报、未来 10 天高低温、空气质量与天气细节，数据来自 Open-Meteo。" />
+<title>天气战士 · 老实看天气</title>
+<!-- 内联 SVG 印章图标（朱红→天蓝印章"天"），避免额外请求，也避免 /favicon.ico 404 -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='13' fill='%231677a8'/%3E%3Ctext x='32' y='45' font-size='36' text-anchor='middle' fill='%23ffffff' font-family='KaiTi,Kaiti SC,STKaiti,serif'%3E天%3C/text%3E%3C/svg%3E" />
+<!-- 预连接到气象接口：省掉 TLS 握手的一程，首个请求更快 -->
+<link rel="preconnect" href="https://api.open-meteo.com" crossorigin />
+<link rel="preconnect" href="https://geocoding-api.open-meteo.com" crossorigin />
+<!-- 空气质量是首屏后 ~1s 才发的独立请求：先握手，AQI 卡不用再等一程 TLS -->
+<link rel="preconnect" href="https://air-quality-api.open-meteo.com" crossorigin />
+<link rel="dns-prefetch" href="https://earthquake.usgs.gov" />
+<link rel="dns-prefetch" href="https://ipwho.is" />
+<!-- 顺序有讲究：style.css 是骨架（尺寸/布局），paper.css 只换配色与质感，
+     mobile.css 只关在 media query 里改窄屏。后两个都要压在 style.css 之后。 -->
+<link rel="stylesheet" href="assets/style.css?v=03bb6d64" />
+<link rel="stylesheet" href="assets/paper.css?v=07d9fb6d" />
+<link rel="stylesheet" href="assets/mobile.css?v=87aee926" media="(max-width:1180px)" />
+<!-- 天气卡片视图：信息架构按 Apple Weather / Pixel Weather 的层次化卡片重做，最后加载以覆盖骨架样式 -->
+<link rel="stylesheet" href="assets/weather.css?v=94a73891" />
+<script src="assets/boot.js?v=bc133eee"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主要内容</a>
+<!-- 首屏磨砂遮罩：示例数据期间挡住假温度，真实数据落地后由 app.js 撤掉 -->
+<div class="boot-veil" id="bootVeil" role="status" hidden><span>正在获取实时数据…</span></div>
+<noscript><div class="errbar" style="display:block">当前环境禁用了 JavaScript，搜索与图表无法工作。请在浏览器设置中允许脚本后刷新。</div></noscript>
+<div class="errbar" id="errbar"></div>
+<div class="loadbar" id="loadbar"></div>
+
+<!-- 全屏 / 沉浸模式的退出按钮（两种模式共用，Esc 同样可退） -->
+<button class="fs-exit" id="fsExit" title="退出全屏（Esc）">
+  <svg viewBox="0 0 24 24" width="11" height="11"><path fill="none" stroke="currentColor" stroke-width="2.2" d="M9 4v5H4M15 20v-5h5M15 4v5h5M9 20v-5H4"/></svg>
+  退出全屏
+</button>
+
+<!-- ============ TOP BAR ============ -->
+<header class="topbar">
+  <h1 class="brand" aria-label="天气战士 · 老实看天气 · 一眼看懂">
+    <!-- 印章式标记：方底、朱红、楷书"天"，与工作台那枚"台"同一套做法。
+         原来的蓝色云朵图标在纸墨底上显得像贴纸，换成字印更像一本书的封面。 -->
+    <div class="logo" aria-hidden="true">天</div>
+    <div class="brand-txt">
+      <b>天气战士</b><span>老实看天气 · 一眼看懂</span>
+    </div>
+  </h1>
+
+  <div class="search">
+    <svg viewBox="0 0 24 24" width="12" height="12"><path fill="none" stroke="currentColor" stroke-width="2" d="M10.5 17a6.5 6.5 0 1 1 0-13 6.5 6.5 0 0 1 0 13Zm4.8.2 4 4"/></svg>
+    <input id="searchInput" type="text" placeholder="搜索城市 · 拼音 / 英文" autocomplete="off" aria-label="搜索城市" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="searchDrop" />
+    <div class="search-drop" id="searchDrop" role="listbox" aria-label="城市搜索结果"></div>
+  </div>
+
+    <!-- 原先这里有四个长下拉（行情刷新 / 涨跌颜色 / 波动口径 / 界面），已合并进「设置」菜单，
+        DOM 一并移除（2026-11-03）；这四项都能在设置菜单里改，功能一个不少。 -->
+
+  <div class="spacer"></div>
+
+  <button class="btn-primary" id="fullBtn" title="浏览器全屏；被预览面板拦截时自动切换为沉浸模式">
+    <svg viewBox="0 0 24 24" width="11" height="11"><path fill="none" stroke="currentColor" stroke-width="2.2" d="M4 9V4h5M20 15v5h-5M20 9V4h-5M4 15v5h5"/></svg>
+    <span id="fsLabel">点击全屏天气</span>
+  </button>
+  <!-- 一键浅/深切换：设置菜单里那两项是同一条 applyTheme 的第二个入口，这里只是把它提到顶栏更好找 -->
+  <button class="ghost theme-quick" id="themeBtn" title="切换到深色（当前浅色）" aria-label="切换界面配色">
+    <span id="themeIco" aria-hidden="true"></span>
+  </button>
+  <!-- 展开式面板，不是 ARIA menu：里面是开关与分段选择，读屏该报的是
+       「已展开/已收起」而不是「菜单」。原先的 aria-haspopup="true" 会承诺
+       一套方向键菜单语义，实际给不出（2026-11-17 走查）。 -->
+  <button class="ghost" id="settingsBtn" title="自动刷新 / 温度颜色 / 对比方式 / 界面配色" aria-expanded="false" aria-controls="menuPop">
+    <svg viewBox="0 0 24 24" width="13" height="13"><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.9"/><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M12 2.8v2.4m0 13.6v2.4M4.5 12H2.1m19.8 0h-2.4M6.7 6.7 5 5m14 14-1.7-1.7M17.3 6.7 19 5M5 19l1.7-1.7"/></svg>
+    设置
+  </button>
+  <button class="ghost" id="glossaryBtn" title="说人话 · 13 个词">说人话</button>
+  <button class="ghost" id="refreshBtn">
+    <svg viewBox="0 0 24 24" width="11" height="11"><path fill="none" stroke="currentColor" stroke-width="2.2" d="M20 12a8 8 0 1 1-2.6-5.9M20 4v4h-4"/></svg>
+    刷新
+  </button>
+  <div class="clock">
+    <b id="clockTime">13:25:15</b>
+    <span id="clockDate">2026-10-23 星期五</span>
+  </div>
+  <div class="menu-pop" id="menuPop" role="group"></div>
+</header>
+
+<!-- ============ NAV TABS ============ -->
+<nav class="tabbar">
+  <!-- 以下三个是「专业曲线」视图的副图切换开关，数据为 Open-Meteo 逐小时/逐日预报值，
+       不是雷达回波或卫星云图观测。默认卡片视图下由 weather.css 隐藏，避免点了看不到内容。 -->
+  <button class="tab" data-v="intraday" data-s="precip" title="切换专业视图副图为 Open-Meteo 逐小时降水量预报（非雷达回波观测）"><svg viewBox="0 0 24 24" width="12" height="12"><path fill="none" stroke="currentColor" stroke-width="1.8" d="M3 20h18M5 17V11M9.5 17V6M14 17v-8M18.5 17V9"/></svg>逐小时降水</button>
+  <button class="tab" data-v="intraday" data-s="cloud" title="切换专业视图副图为 Open-Meteo 逐小时云量预报（非卫星云图）"><svg viewBox="0 0 24 24" width="12" height="12"><path fill="none" stroke="currentColor" stroke-width="1.7" d="M7 17h10a3.5 3.5 0 0 0 .2-7 5.5 5.5 0 0 0-10.5-1.2A3.8 3.8 0 0 0 7 17Z"/></svg>逐小时云量</button>
+  <button class="tab" data-v="fcast" data-s="precip" title="切换专业视图为未来日降水量预报"><svg viewBox="0 0 24 24" width="12" height="12"><path fill="none" stroke="currentColor" stroke-width="1.7" d="M7 14a4 4 0 1 1 1.2-7.8A5 5 0 0 1 17 8.4 3.6 3.6 0 0 1 16.4 15H8m2 3.4-1 1.6m4.4-1.6-1 1.6m4.4-1.6-1 1.6"/></svg>逐日降水</button>
+  <!-- 低频数据模块收进「更多」：tabbar 单行只留高频项，
+       需要海温 / 预警 / 地震 / 天文时点开弹层（按钮本体不变，仍是原 .tab[data-mod]）。
+       弹层挂在 body 层用 fixed 定位：tabbar 在 ≤1180px 是 overflow 滚动容器，
+       放它里面会被裁掉。 -->
+  <div class="tab-more" id="tabMore">
+    <button class="tab tab-more-btn" id="tabMoreBtn" type="button" aria-haspopup="true" aria-expanded="false" title="更多数据模块">
+      <svg viewBox="0 0 24 24" width="12" height="12"><path fill="none" stroke="currentColor" stroke-width="1.8" d="M5 12h14M12 5v14"/></svg>更多数据
+    </button>
+  </div>
+  <div class="spacer"></div>
+  <button class="tab vm-toggle" id="vmToggle" type="button" aria-pressed="false" title="切换到专业曲线视图">专业曲线</button>
+  <span class="tab-dim">数据：Open-Meteo 逐小时</span>
+</nav>
+
+<!-- ============ TICKER ============ -->
+<section class="ticker" role="region" aria-label="收藏城市快捷条">
+  <div class="ticker-label">城市列表</div>
+  <div class="ticker-track" id="tickerTrack"></div>
+</section>
+
+<!-- ============ BODY ============ -->
+<main class="layout" id="main" tabindex="-1">
+
+  <!-- LEFT SIDEBAR -->
+  <aside class="sidebar">
+    <div class="side-head">
+      <span class="side-cap">当前位置</span>
+      <div class="loc-row">
+        <span class="loc-pin">
+          <svg viewBox="0 0 24 24" width="12" height="12"><path fill="none" stroke="currentColor" stroke-width="1.9" d="M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11Z"/><circle cx="12" cy="10" r="2.4" fill="currentColor"/></svg>
+          定位当前位置
+        </span>
+        <span class="caret">▾</span>
+      </div>
+      <div class="loc-sub">
+        <!-- 2026-11-12 走查：此处曾写死「纬度 39.90 · 经度 116.41」（北京坐标），
+             与当前城市（上蔡 33.25°N / 114.02°E）自相矛盾。改为由 app.js 按选中城市渲染。 -->
+        <span id="locCoords">纬度 -- · 经度 --</span>
+      </div>
+    </div>
+
+    <div class="side-index" id="sideIndex"></div>
+
+    <div class="list-head">
+      <span class="lh-title">城市列表</span>
+      <div class="lh-tabs">
+        <button class="on" data-filter="all">全部</button>
+        <button data-filter="fav">收藏 <span id="favTabN">0</span></button>
+      </div>
+    </div>
+
+    <div class="city-list" id="cityList" aria-describedby="cityListHint" aria-keyshortcuts="F"></div>
+    <span id="cityListHint" class="sr-only">上下方向键移动，回车选择城市，F 键收藏或取消收藏当前城市（行内星标按钮同样可用）</span>
+    <!-- 各城当前温度对比：用同一份轻量数据填满城市列表下方的留白（大屏才显示） -->
+    <div class="side-fill" id="sideFill"></div>
+
+    <div class="side-foot">
+      <div class="sf-row"><span>已收藏</span><b id="favCount">--</b></div>
+      <div class="sf-row"><span>自动刷新</span><b>15 分钟</b></div>
+      <div class="sf-row"><span>预报</span><b>逐小时 · 10 天</b></div>
+    </div>
+  </aside>
+
+  <!-- STAGE：legacy = 专业曲线视图，默认移出视口但保留 DOM 尺寸，切换即可显示 -->
+  <section class="stage legacy">
+
+    <!-- HERO：App 式头部 —— 大天气图标 + 大温度 + 一句话结论，一眼看懂今天 -->
+    <div class="hero">
+      <div class="hero-head">
+        <h1 class="city-name" id="heroCity">--</h1>
+        <button class="star-big" id="heroStar" type="button" aria-pressed="false" aria-label="收藏当前城市"></button>
+        <span class="hero-code" id="heroCode">载入中…</span>
+        <span class="src-tag" title="当前时刻的数值来自 Open-Meteo best_match 数值模式（模式插值到当前整点），不是地面台站实测；模式全球约 6 小时、区域 1~3 小时更新一次。">Open-Meteo 模式 <b id="heroObs">--:--</b></span>
+        <span class="wbadge danger" id="heroAlert" style="display:none"></span>
+        <span class="wbadge demo" id="demoChip" style="display:none">示例数据 · 气象接口不可达</span>
+      </div>
+
+      <!-- 大图标 + 大温度 + 高低温/风湿：比扫一排数字直观得多 -->
+      <div class="hero-now">
+        <div class="hn-icon" id="heroBigIcon" aria-hidden="true"><!-- js --></div>
+        <div class="hn-main">
+          <div class="hn-temp"><span id="curTemp">--</span><i>℃</i></div>
+          <div class="hn-wx"><em id="hnWx">--</em> · 体感 <b id="hnFeels">--℃</b></div>
+          <div class="delta hn-delta" id="curDelta"><b>--</b><em>--</em></div>
+          <div class="hn-sub">比昨天同一时间</div>
+        </div>
+        <!-- 关键指标带：填掉大温度卡中间的横向留白，数值全部来自同一份 model，无估算 -->
+        <div class="hn-key" id="hnKey" aria-label="当前关键气象指标"></div>
+        <div class="hn-side">
+          <div class="hn-hl">最高 <b class="hot" id="hnHi">--°</b><span class="hn-sep">/</span>最低 <b class="cold" id="hnLo">--°</b></div>
+          <div class="hn-meta" id="hnMeta">--</div>
+        </div>
+      </div>
+
+      <!-- 一句话天气结论：由本站已有预报要素按规则机械生成，不是官方预警 -->
+      <div class="hero-brief" id="heroBrief" role="status" aria-live="polite">
+        <span class="hb-mark" aria-hidden="true"></span>
+        <span class="hb-text" id="heroBriefText">正在生成天气摘要…</span>
+        <span class="hb-note">机械生成 · 非官方预警</span>
+      </div>
+
+      <!-- 站点研判条：只有触到阈值才出现（暴雨 / 大风 / 雷暴 / 高温 / 寒潮 …）。
+           此前这些信号只藏在「更多数据 → 预警信号」弹层里，首页暴雨天和阴天长得一模一样。 -->
+      <button class="risk-strip" id="riskStrip" type="button" hidden>
+        <span class="rs-lv" id="riskLv">蓝色</span>
+        <span class="rs-kind" id="riskKind">暴雨</span>
+        <span class="rs-txt" id="riskTxt"></span>
+        <span class="rs-more" id="riskMore" hidden></span>
+        <span class="rs-note">站点研判 · 非官方</span>
+      </button>
+
+      <!-- 逐小时舒适色带：气温按冷暖着色 + 天气图标 + 降水概率 -->
+      <div class="hourstrip" id="hourStrip">
+        <div class="hs-head"><span>逐小时 · 气温冷暖带</span><span class="hs-scale"><i class="hs-sw" style="background:hsl(220,72%,46%)"></i>冷<i class="hs-sw" style="background:hsl(0,72%,48%)"></i>热</span></div>
+        <div class="hs-track" id="hsTrack"><!-- js --></div>
+      </div>
+
+      <!-- 指标明细默认收起：需要时再展开（选择会记住） -->
+      <button class="sg-toggle" id="sgToggle" type="button" aria-expanded="false" aria-controls="heroDetails">展开指标明细（24 项）</button>
+      <div class="hero-details" id="heroDetails" hidden>
+        <!-- 昨今对比：今天 vs 昨天 -->
+        <div class="cmp-card" id="cmpCard">
+          <div class="cmp-head"><span>昨今对比</span><span class="cmp-tag" id="cmpTag">日均温</span></div>
+          <div class="cmp-vals">
+            <div class="cmp-side"><span class="cmp-lab">今日</span><b id="cmpToday">--</b></div>
+            <div class="cmp-mid"><span class="cmp-arrow">→</span><span class="cmp-diff" id="cmpDiff">--</span></div>
+            <div class="cmp-side"><span class="cmp-lab">昨日</span><b id="cmpYest">--</b></div>
+          </div>
+          <div class="cmp-bars" id="cmpBars"><!-- js --></div>
+        </div>
+        <div class="statgrid" id="statGrid"><!-- js --></div>
+      </div>
+
+    </div>
+
+    <!-- CHART -->
+    <div class="chartcard">
+      <div class="chart-head">
+        <div class="vtabs" id="vtabs" role="tablist" aria-label="主图视图">
+          <button role="tab" class="on" data-view="intraday" aria-selected="true" aria-controls="mainChart">今天逐时</button>
+          <button role="tab" data-view="d7" aria-selected="false" aria-controls="mainChart">近7天</button>
+          <button role="tab" data-view="dayk" aria-selected="false" aria-controls="mainChart">近42天</button>
+          <button role="tab" data-view="weekk" aria-selected="false" aria-controls="mainChart">按周</button>
+          <button role="tab" data-view="monthk" aria-selected="false" aria-controls="mainChart">按月</button>
+          <button role="tab" data-view="fcast" aria-selected="false" aria-controls="mainChart">未来7天</button>
+        </div>
+        <div class="chart-legend" id="chartLegend">
+          <span><i id="lgL1">两小时前</i> <b id="lgObs">--</b></span>
+          <span><i id="lgL2">现在</i> <b id="lgNow">--</b></span>
+          <span><i id="lgL3">数据点数</i> <b id="lgVis">--</b></span>
+        </div>
+        <!-- 数据表：canvas 对读屏用户是黑盒，这里给出同源的逐行数值 -->
+        <button class="tbl-toggle" id="tblBtn" type="button" aria-pressed="false" aria-controls="chartTable" title="把当前图表换成可读的数据表（读屏 / 复制数值用）">数据表</button>
+      </div>
+
+      <div class="chart-wrap">
+        <canvas id="mainChart" role="img" aria-label="气温走势主图（可切换今天逐时 / 近7天 / 近42天 / 按周 / 按月 / 未来7天）"></canvas>
+        <div class="cross-tip" id="mainTip"></div>
+        <div class="chart-table" id="chartTable" hidden></div>
+      </div>
+
+      <div class="sub-head">
+        <div class="vtabs tiny" id="subtabs" role="group" aria-label="副图指标">
+          <button class="on" data-sub="diff">温差</button>
+          <button data-sub="precip">降水</button>
+          <button data-sub="wind">风</button>
+          <button data-sub="cloud">云量</button>
+          <button data-sub="air">空气</button>
+        </div>
+        <div class="sub-legend" id="subLegend"></div>
+      </div>
+
+      <div class="chart-wrap sub">
+        <canvas id="subChart" role="img" aria-label="指标副图：温差 / 降水 / 风 / 云量 / 空气"></canvas>
+        <div class="cross-tip" id="subTip"></div>
+      </div>
+    </div>
+
+  </section>
+
+  <!-- RIGHT RAIL：作为 layout 直接子级，与 sidebar / stage 三栏并列，独立成列，彻底消除 grid 跨栏空白 -->
+  <aside class="rail legacy">
+    <!-- 太阳位置：实时方位/高度 + 当日日出日落方位与正午高度（参考 suncalc.org）。 -->
+    <div class="sun-card in-rail" id="sunCard">
+      <div class="sc-head"><span>☀ 太阳位置</span><span class="sc-live" id="sunLive">实时</span></div>
+      <div class="sc-now">
+        <div class="sc-big"><b id="sunAz">--</b><em>方位角</em></div>
+        <div class="sc-big"><b id="sunAlt">--</b><em>高度角</em></div>
+      </div>
+      <div class="sc-row">
+        <span>日出方位<b id="sunSrAz">--</b></span>
+        <span>日落方位<b id="sunSsAz">--</b></span>
+        <span>正午高度<b id="sunNoon">--</b></span>
+      </div>
+    </div>
+    <div class="rail-block">
+      <div class="rail-title">
+        <span class="rail-name">未来5天高低温</span>
+        <span class="rail-tabs"><button type="button" class="on" data-fc="5">5天</button><button type="button" data-fc="7">7天</button></span>
+      </div>
+      <div class="rail-note" id="railNote">未来5天预报 · 台站 54511 · 发布 10-23 12:00</div>
+      <div class="fc-head"><span>日期</span><span>项</span><span>值</span><span>水</span></div>
+      <div class="fc-list" id="fcList"></div>
+    </div>
+
+    <div class="rail-block grow">
+      <div class="rail-title">
+        <span class="rail-name">逐小时</span>
+        <span class="rail-tabs"><button type="button" class="on" data-flow="1">按小时</button><button type="button" data-flow="3">三小时</button></span>
+        <span class="rail-count" id="flowCount"></span>
+      </div>
+      <div class="flow-head"><span>时间</span><span>气温</span><span>雨量</span></div>
+      <div class="flow-list" id="flowList"></div>
+    </div>
+  </aside>
+
+  <!-- 默认「天气卡片」视图：今日大卡 / 逐小时横滑 / 未来 10 日温度区间 /
+       细节 bento / 日出日落 / 空气质量 / 数据来源。由 weather-view.js 用同一份 model 填充。 -->
+  <section class="w-view" id="weatherView" aria-label="天气卡片视图"></section>
+
+</main>
+
+<!-- ============ STATUS ============ -->
+<footer class="statusbar">
+  <div class="status-line">
+    <span class="st-left">当前城市 <b id="stCity">--</b> · 模式 <b id="stObs">--:--</b> · 下次刷新 <b id="stNext">--</b></span>
+    <span class="st-mid" title="全部天气数值来自 Open-Meteo best_match 数值模式（当前时刻=模式插值，历史时段=模式历史值），不是地面台站实测。模型更新频率取自 Open-Meteo 官方说明：全球模式约 6 小时、高分辨率区域模式 1~3 小时。空气质量来自 CAMS，CC BY 4.0 需署名。">预报 Open-Meteo best_match · 空气 CAMS（CC BY 4.0）· 地震 USGS</span>
+    <span class="st-right">
+      <!-- 初值不能写「已更新」：首屏渲染的其实是内置示例模型，实测标签已经写着
+           「示例数据 · 气象接口不可达」时，这里还显示「已更新」，同屏自相矛盾约 1 秒。 -->
+      <span id="stVersion">v9.5.1 · 获取中</span>
+      <span class="st-sep">|</span>
+      <span id="bootState">启动中…</span>
+      <span id="stStore" class="st-warn-tag" style="display:none" title="当前环境禁止本地存储（内嵌预览的 sandbox / 换源导致）。选择会记在地址栏 #city= 里，双击 standalone.html 或用本地服务器打开即可长期记住。">状态未落盘</span>
+      <!-- 原先这里挂着「下载客户端 / Android app」两个 href="#" 的死链，点了一点反应都没有。
+           本站是纯网页，没有客户端可下，删掉比留个假按钮诚实。 -->
+    </span>
+  </div>
+  <div class="status-warn">
+    <span class="warn-ico">⚠</span>
+    本站不能代替官方气象服务，不发布气象预警 —— 仅供复盘与参考，请以中国气象局 / 中央气象台发布为准。
+  </div>
+</footer>
+
+<!-- ============ 手机底部快捷定位条（>820px 时 CSS 不渲染） ============
+     2026-11-12 走查：这排按钮原先叫「今天 / 7天 / 预报」，实现是去点 #vtabs 切图表视图；
+     但在默认的天气卡片视图里 #vtabs 位于被移出视口的 .stage.legacy，
+     切了也看不见，用户只感到「页面滚了一下」——名实不符。
+     现在改成定位条：卡片视图里滚到对应卡片，专业曲线视图里才切图表视图。
+     定位条不表达「当前在哪一页」，所以取消常驻的 .on 高亮。 -->
+<nav class="mtabbar" id="mTabbar" aria-label="快捷定位">
+  <button data-mtab="today" aria-label="跳到今日天气">
+    <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M7 14.5a4 4 0 1 1 1.2-7.7A5 5 0 0 1 17 8.6a3.6 3.6 0 0 1 .4 7.2H8m2 3.6l-1 1.8m4.4-1.8-1 1.8m4.4-1.8-1 1.8"/></svg>
+    <span>今天</span>
+  </button>
+  <button data-mtab="hourly" aria-label="跳到逐小时">
+    <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M3 17l4.6-6.2 3.2 3.1L15.4 6l5.6 9.4"/></svg>
+    <span>逐小时</span>
+  </button>
+  <button data-mtab="daily" aria-label="跳到未来 10 天">
+    <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M4 20V9m5 11V5m5 15v-8m5 8V8"/></svg>
+    <span>10天</span>
+  </button>
+  <button data-mtab="cities" aria-label="切换城市">
+    <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M12 21s7-6.1 7-11a7 7 0 1 0-14 0c0 4.9 7 11 7 11Z"/><circle cx="12" cy="10" r="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/></svg>
+    <span>城市</span>
+  </button>
+  <button data-mtab="more" aria-label="更多设置" aria-expanded="false" aria-controls="menuPop">
+    <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.9" fill="currentColor"/><circle cx="12" cy="12" r="1.9" fill="currentColor"/><circle cx="19" cy="12" r="1.9" fill="currentColor"/></svg>
+    <span>更多</span>
+  </button>
+</nav>
+
+<div class="modal" id="glossary" role="dialog" aria-modal="true" aria-labelledby="glossaryTitle">
+  <div class="modal-box" tabindex="-1">
+    <div class="modal-head"><b id="glossaryTitle">说人话 · 13 个词</b><button class="modal-x" type="button" data-close="1" aria-label="关闭术语说明">✕</button></div>
+    <div class="modal-body">
+      <div class="gl-sec">天气卡片里（默认视图）</div>
+      <div class="term gl"><b><span class="gl-n">1</span>模式值 / 今日预报</b><p>主卡那个大数字是「当前这一小时」的数值模式插值，不是气象站实测——卡头写着「模式 10:41 · 逐时预报」就是在提醒这件事（指标明细卡的副标题也写「模式值」）。同一张卡上的数字都来自同一次取数，所以能互相加减。</p></div>
+      <div class="term gl"><b><span class="gl-n">2</span>体感温度</b><p>综合气温、湿度与风算出的「人实际觉得多热多冷」。细节卡下面写的是「体感比气温高 / 低多少℃」：低多半是有风，高多半是闷湿；差值不到 0.5℃ 就写「与气温接近」。</p></div>
+      <div class="term gl"><b><span class="gl-n">3</span>风：m/s 和「级」</b><p>两个单位同时给。m/s 是国际单位，曲线和逐小时数据都用它；「2 级」是日常说的蒲福风级（0 级无风，6 级以上出门要留神）。</p></div>
+      <div class="term gl"><b><span class="gl-n">4</span>降水概率 % ≠ 降水量 mm</b><p>% 是「这个小时会不会下」（今日逐小时平均），mm/h 是「下了多少」。所以常见 0.0 mm/h 配 39%：报了可能下，但这一小时还没下。</p></div>
+      <div class="term gl"><b><span class="gl-n">5</span>紫外线「弱」</b><p>按紫外线指数分级：0–2 弱、3–5 中等、6–7 强、8–10 很强、11 以上极强。卡片给的是今日最高值，不是此刻。</p></div>
+      <div class="term gl"><b><span class="gl-n">6</span>未来 10 天的色条</b><p>蓝红细条左端＝当日最低、右端＝当日最高，位置按这 10 天的极值区间归一，所以一眼能看出「哪天最冷、哪天最热」。左边的 mm 是当日降水量。</p></div>
+      <div class="term gl"><b><span class="gl-n">7</span>逐小时带里的「—」</b><p>表示这一小时缺数（数据源没给值）。本站不补齐、不插值——空着比编一个好看。降水概率为 0% 时会照实写「0%」，和「—」不是一回事。</p></div>
+      <div class="gl-sec">切到专业曲线后</div>
+      <div class="term gl"><b><span class="gl-n">8</span>今天逐时</b><p>今天每小时气温连成一条线，蓝＝冷、红＝热；黄线是昨天同一整点，紫色虚线是近 7 天平均。下方「逐小时 · 气温冷暖带」把每个整点的气温、天气图标和降水概率横排成一条。</p></div>
+      <div class="term gl"><b><span class="gl-n">9</span>白天温差</b><p>今天最高减最低，衡量一天冷热落差；副图「温差」柱就是它。早晚加减衣服看这个。</p></div>
+      <div class="term gl"><b><span class="gl-n">10</span>升温标红</b><p>国内习惯：升温标红、降温标绿。可在「设置 → 温度颜色」切欧美口径（升温标绿），全站配色和图表一起变。</p></div>
+      <div class="term gl"><b><span class="gl-n">11</span>近42天 / 按周 / 按月</b><p>每天一根蜡烛：开＝当日 00 时气温，收＝23 时气温，上下影＝当日极值，下方量柱是白天温差（副图切到降水 / 风 / 云量时换成对应指标）。「近42天」一天一根；「按周 / 按月」把同一周/同一月的首尾与极值聚成一根，看趋势用；副图也跟着变成周/月聚合（周降水、月最大风速等），上下两块画布横轴才对得上。</p></div>
+      <div class="term gl"><b><span class="gl-n">12</span>未来7天</b><p>未来几天的预测用半透明虚线画，不和已经过去的时段混在一起。</p></div>
+      <div class="term gl"><b><span class="gl-n">13</span>数据点数</b><p>本次算进曲线的逐小时数据点个数，越多越可信。状态栏中间那句数据源，悬停能看到「本次载入 N 天逐日 · M 条逐小时」，是同一口径。</p></div>
+    </div>
+    <div class="modal-foot">数据源 Open-Meteo · 仅供参考，本站不发布气象预警</div>
+  </div>
+</div>
+
+<div class="modal" id="detailModal" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+  <div class="modal-box pn-box" tabindex="-1">
+    <div class="modal-head"><b id="detailTitle">全部 24 项指标</b><button class="modal-x" type="button" data-close="1" aria-label="关闭指标明细">✕</button></div>
+    <div class="modal-body" id="detailBody" tabindex="0" aria-label="全部 24 项指标明细，可滚动"></div>
+    <div class="modal-foot">与主卡同一份 model：Open-Meteo best_match 逐小时数值模式（当前时刻=模式插值，非台站实测）；月出/月落由 SunCalc 按本城经纬度计算。</div>
+  </div>
+</div>
+
+<div class="modal" id="panel" role="dialog" aria-modal="true" aria-labelledby="panelTitle">
+  <div class="modal-box pn-box" tabindex="-1">
+    <div class="modal-head"><b id="panelTitle">面板</b><button class="modal-x" type="button" data-close="1" aria-label="关闭面板">✕</button></div>
+    <div class="modal-body" id="panelBody"></div>
+    <div class="modal-foot" id="panelFoot"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- 云端后端（WorkBuddy Cloud Service）：跨设备共享看板从这里取配置。
+     仅在云端部署入口注入；本地以 serve.js 打开 index.html 时此块不存在，整条云端分支不触发。 -->
+
+
+<script src="assets/suncalc.js?v=3fda76c9"></script>
+<script src="assets/cities.js?v=64875b41"></script>
+<script src="assets/chart.js?v=6626fcb6"></script>
+<script src="assets/weather-view.js?v=d47b5633"></script>
+<script src="assets/app.js?v=f1311277"></script>
+
+<!-- 「更多数据」弹层（fixed 定位，挂在 body 层避免被 tabbar 的 overflow 裁剪） -->
+<div class="tab-more-pop" id="tabMorePop" hidden>
+  <button class="tab" data-mod="sea" title="Open-Meteo Marine 海表温度与本站气温对比；就近格点落在陆地时返回空值（内陆城市与上海均如此）"><svg viewBox="0 0 24 24" width="12" height="12"><path fill="none" stroke="currentColor" stroke-width="1.7" d="M3 15c2-2 3.6 2 5.6 0S12 13 14 15s3.6-2 6 0M3 19c2-2 3.6 2 5.6 0S12 17 14 19s3.6-2 6 0"/><circle cx="17" cy="8" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>海温 · 沿海</button>
+  <button class="tab warn" data-mod="warn" title="按预报要素推导的提醒（非官方发布）"><svg viewBox="0 0 24 24" width="12" height="12"><path fill="none" stroke="currentColor" stroke-width="1.8" d="M12 4 3 20h18L12 4Zm0 5v5m0 2.6v.8"/></svg>预警信号</button>
+  <button class="tab" data-mod="quake" title="附近 2000 公里内、近 8 天的地震"><svg viewBox="0 0 24 24" width="12" height="12"><path fill="none" stroke="currentColor" stroke-width="1.7" d="M3 16h2l3-6 3 9 3-13 3 10h4"/></svg>地震</button>
+  <button class="tab" data-mod="astro" title="日出日落 / 昼长 / 月相"><svg viewBox="0 0 24 24" width="12" height="12"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/><ellipse cx="12" cy="12" rx="9.4" ry="3.8" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>天文</button>
+</div>
+</body>
+</html>
